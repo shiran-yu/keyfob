@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "keyfob",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Keep API keys and tokens out of agent conversations and hand each command only the secrets it needs.",
   "author": {
     "name": "Shiran Yu",
