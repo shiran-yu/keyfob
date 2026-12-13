@@ -25,8 +25,9 @@ running commands; use a `keyfob` already on `PATH` only when it is the same inst
    `openreview-password`, `github-token`, or `openalex-key`; reuse a name `keyfob ls --json` already lists.
    - **In Antigravity CLI (`agy`)**, run `keyfob request <name> --env <VAR> --reason <text> [--obtain <URL>]`,
      then ask the user to run `keyfob add <name> --env <VAR>` in their own terminal. After they confirm it is stored,
-     verify with `keyfob ls --json` and proceed under `keyfob run`. The PreToolUse hook guards `run_command` calls
-     against token exposure and enforces `keyfob run` for declared groups.
+     verify with `keyfob ls --json` and proceed under `keyfob run`. The `PreToolUse` hook guards `run_command` and
+     `read_file`/`view_file` against token exposure and enforces `keyfob run` for declared groups; the `PreInvocation`
+     hook captures pasted `keyfob:` lines or recognised tokens and terminates the turn before the model is called.
    - **In Codex**, run `keyfob request <name> --env <VAR> --reason <text> [--obtain <URL>]`, then ask the user
      to run `keyfob add <name> --env <VAR>` in their own terminal. After they say it is stored, verify with
      `keyfob ls --json` and continue under `keyfob run`. When the user has explicitly trusted the plugin hooks,
@@ -42,8 +43,8 @@ running commands; use a `keyfob` already on `PATH` only when it is the same inst
      The person may also open `/keyfob` themselves or run `keyfob add <name>` in their own terminal.
    `keyfob add <name> --from-env VAR` is safe for the agent to run when the value is already in its environment.
 5. **A recognised token pasted without a `keyfob:` line** is stored as `pasted-N`. In Claude Code the prompt
-   is rewritten with `[keyfob:pasted-N]`; in Codex the prompt is blocked and must be resent without the value.
-   Ask what it is for, then `keyfob rename pasted-N <name>`.
+   is rewritten with `[keyfob:pasted-N]`; in Antigravity CLI and Codex the prompt is blocked/terminated and must be
+   resent without the value. Ask what it is for, then `keyfob rename pasted-N <name>`.
 6. **Deleting** (`keyfob rm`) requires the user. Claude Code and Antigravity CLI ask for approval; Codex blocks it because
    PreToolUse cannot request approval yet, so tell the user to run the deletion in their own terminal.
 

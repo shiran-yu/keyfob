@@ -318,6 +318,13 @@ impl Ctx {
         Ctx { secret_vars: decl::secret_vars(&d), protected, patterns, groups }
     }
 
+    fn load_protected_only() -> Ctx {
+        let d: Decls = decl::load();
+        let mut protected = vec![util::data_dir()];
+        protected.extend(d.deny_paths.iter().cloned());
+        Ctx { secret_vars: BTreeSet::new(), protected, patterns: vec![], groups: vec![] }
+    }
+
     fn is_secret_var(&self, var: &str) -> bool {
         self.secret_vars.contains(var) || util::secret_like_var(var)
     }
@@ -333,16 +340,49 @@ impl Ctx {
     }
 
     fn protected_path(&self, word: &str) -> Option<PathBuf> {
-        let expanded = if let Some(rest) = word.strip_prefix("~/") {
+        self.protected_path_in(word, None)
+    }
+
+    fn protected_path_in(&self, word: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+        let expanded = if word == "~" {
+            util::home()
+        } else if let Some(rest) = word.strip_prefix("~/") {
             util::home().join(rest)
         } else if let Some(rest) = word.strip_prefix("$HOME/").or_else(|| word.strip_prefix("${HOME}/")) {
             util::home().join(rest)
         } else {
             PathBuf::from(word)
         };
-        let abs = if expanded.is_absolute() { expanded } else { return None };
-        self.protected.iter().find(|p| abs.starts_with(p) || Path::new(&abs) == p.as_path()).cloned()
+        let abs = if expanded.is_absolute() {
+            expanded
+        } else {
+            let base = cwd.filter(|c| c.is_absolute())?;
+            base.join(expanded)
+        };
+        let norm = normalize_path(&abs);
+        self.protected
+            .iter()
+            .find(|p| {
+                let np = normalize_path(p);
+                norm.starts_with(&np) || norm == np
+            })
+            .cloned()
     }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ judging
@@ -594,6 +634,33 @@ fn antigravity_hook_result(verdict: Verdict) -> Value {
     }
 }
 
+pub fn judge_read_path(path: &str, cwd: Option<&Path>, ctx: &Ctx) -> Verdict {
+    if let Some(p) = ctx.protected_path_in(path, cwd) {
+        return deny(format!("{} holds secrets; reading it would put them in the conversation. Use `keyfob ls` and `keyfob run`.", util::tilde(&p)));
+    }
+    Verdict::Allow
+}
+
+fn extract_read_path(v: &Value) -> Option<&str> {
+    let args = &v["toolCall"]["args"];
+    let input = &v["tool_input"];
+    [
+        args["Path"].as_str(),
+        args["AbsolutePath"].as_str(),
+        args["TargetFile"].as_str(),
+        args["path"].as_str(),
+        args["file_path"].as_str(),
+        input["file_path"].as_str(),
+        input["Path"].as_str(),
+        input["AbsolutePath"].as_str(),
+        input["TargetFile"].as_str(),
+        input["path"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| !s.trim().is_empty())
+}
+
 /// The hook: Antigravity, Claude Code or Codex PreToolUse JSON on stdin, a decision on stdout.
 pub fn hook() -> i32 {
     let mut input = String::new();
@@ -604,9 +671,18 @@ pub fn hook() -> i32 {
         Ok(v) => v,
         Err(_) => return 0,
     };
+    let cwd = v["cwd"].as_str().map(Path::new);
     let is_antigravity = v.get("toolCall").is_some() || std::env::var("KEYFOB_HOOK_HOST").as_deref() == Ok("antigravity");
     if is_antigravity {
         let tool = v["toolCall"]["name"].as_str().or_else(|| v["tool_name"].as_str()).unwrap_or("");
+        if matches!(tool, "read_file" | "view_file" | "Read") {
+            let verdict = match extract_read_path(&v) {
+                Some(path) => judge_read_path(path, cwd, &Ctx::load_protected_only()),
+                None => Verdict::Allow,
+            };
+            println!("{}", antigravity_hook_result(verdict));
+            return 0;
+        }
         if !tool.is_empty() && tool != "run_command" && tool != "Bash" {
             println!("{}", json!({ "decision": "allow" }));
             return 0;
@@ -625,14 +701,23 @@ pub fn hook() -> i32 {
         return 0;
     }
 
-    if v["tool_name"].as_str().map(|t| t != "Bash").unwrap_or(false) {
+    let tool = v["tool_name"].as_str().unwrap_or("");
+    let codex = std::env::var("KEYFOB_HOOK_HOST").as_deref() == Ok("codex");
+    if matches!(tool, "Read" | "read_file" | "view_file") {
+        if let Some(path) = extract_read_path(&v) {
+            if let Some(output) = hook_result(judge_read_path(path, cwd, &Ctx::load_protected_only()), codex) {
+                println!("{output}");
+            }
+        }
         return 0;
     }
-    let cmd = v["tool_input"]["command"].as_str().unwrap_or("");
+    if !tool.is_empty() && tool != "Bash" && tool != "run_command" {
+        return 0;
+    }
+    let cmd = v["tool_input"]["command"].as_str().or_else(|| v["tool_input"]["CommandLine"].as_str()).unwrap_or("");
     if cmd.trim().is_empty() {
         return 0;
     }
-    let codex = std::env::var("KEYFOB_HOOK_HOST").as_deref() == Ok("codex");
     if let Some(output) = hook_result(judge(cmd, &Ctx::load()), codex) {
         println!("{output}");
     }
@@ -721,9 +806,13 @@ mod tests {
     #[test]
     fn protected_paths_are_denied() {
         assert!(denied("cat /home/u/.local/share/keyfob/secrets.json"));
+        assert!(denied("cat /tmp/../home/u/.local/share/keyfob/secrets.json"));
         assert!(denied("grep api ~/.binance/main"));
         assert!(denied("python3 x.py < /home/u/.local/share/keyfob/secrets.json"));
         assert!(allowed("ls -la /home/u/.local/share/keyfob"));
+        assert!(matches!(judge_read_path("/home/u/.local/share/keyfob/secrets.json", None, &ctx()), Verdict::Deny(_)));
+        assert!(matches!(judge_read_path("secrets.json", Some(Path::new("/home/u/.local/share/keyfob")), &ctx()), Verdict::Deny(_)));
+        assert_eq!(judge_read_path("/tmp/readme.md", None, &ctx()), Verdict::Allow);
     }
 
     #[test]

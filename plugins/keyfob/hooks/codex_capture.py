@@ -40,11 +40,10 @@ def blocked(reason):
     return {"decision": "block", "reason": reason}
 
 
-def handle(event, keyfob, runner=subprocess.run):
-    prompt = event.get("prompt") if isinstance(event, dict) else None
-    if not isinstance(prompt, str) or not looks_sensitive(prompt):
-        return None
-
+def capture_reason(prompt, keyfob, runner=subprocess.run, env=None):
+    """Store detected secrets via `keyfob capture` and return a user-facing block message."""
+    if env is None:
+        env = keyfob_env()
     try:
         completed = runner(
             [keyfob, "capture"],
@@ -54,14 +53,14 @@ def handle(event, keyfob, runner=subprocess.run):
             stderr=subprocess.DEVNULL,
             timeout=55,
             check=False,
-            env=keyfob_env(),
+            env=env,
         )
         report = json.loads(completed.stdout) if completed.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         report = None
 
     if not isinstance(report, dict):
-        return blocked("keyfob detected a likely secret but could not store it. Run `keyfob add <name>` in your terminal, then resend this prompt without the value.")
+        return "keyfob detected a likely secret but could not store it. Run `keyfob add <name>` in your terminal, then resend this prompt without the value."
 
     saved = []
     for field in ("stored", "pending"):
@@ -73,11 +72,18 @@ def handle(event, keyfob, runner=subprocess.run):
 
     if saved and not failed:
         names = ", ".join(saved)
-        return blocked("keyfob stored the secret as %s. Resend the request without the secret value; use `keyfob run` when a command needs it." % names)
+        return "keyfob stored the secret as %s. Resend the request without the secret value; use `keyfob run` when a command needs it." % names
     if saved:
         names = ", ".join(saved)
-        return blocked("keyfob stored %s, but another detected value could not be stored. Add the remaining secret in your terminal, then resend without any secret values." % names)
-    return blocked("keyfob detected a likely secret but did not store it. Run `keyfob add <name>` in your terminal, then resend this prompt without the value.")
+        return "keyfob stored %s, but another detected value could not be stored. Add the remaining secret in your terminal, then resend without any secret values." % names
+    return "keyfob detected a likely secret but did not store it. Run `keyfob add <name>` in your terminal, then resend this prompt without the value."
+
+
+def handle(event, keyfob, runner=subprocess.run):
+    prompt = event.get("prompt") if isinstance(event, dict) else None
+    if not isinstance(prompt, str) or not looks_sensitive(prompt):
+        return None
+    return blocked(capture_reason(prompt, keyfob, runner=runner, env=keyfob_env()))
 
 
 def main(argv=None):

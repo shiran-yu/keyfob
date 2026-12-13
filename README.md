@@ -7,7 +7,7 @@
 Store a token once, let a command receive it for one run, and export nothing into your shell. Claude Code
 includes a masked `/keyfob` panel; Antigravity CLI and Codex use the native CLI, skill, and shell guard.
 
-[![version](https://img.shields.io/badge/version-0.2.1-blue)](https://github.com/shiran-yu/keyfob/releases)
+[![version](https://img.shields.io/badge/version-0.2.2-blue)](https://github.com/shiran-yu/keyfob/releases)
 [![Antigravity CLI](https://img.shields.io/badge/Antigravity_CLI-plugin-4285F4)](https://antigravity.google)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-plugin-D97757)](https://github.com/anthropics/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-plugin-111827)](https://developers.openai.com/plugins/build/plugins)
@@ -28,7 +28,7 @@ From local clone or checkout:
 agy plugin install ./plugins/keyfob
 ```
 
-Or install from marketplace/remote. The plugin registers the `usage` skill and the `run_command` guard hook automatically.
+Or install from marketplace/remote. The plugin registers the `usage` skill, the `PreToolUse` guard hook (`run_command`, `read_file`, `view_file`), and the `PreInvocation` secret-paste capture hook automatically.
 
 ### Codex
 
@@ -114,7 +114,8 @@ review and trust `hooks/codex.json`; without that trust, use terminal entry and 
 
 ## In Antigravity CLI (`agy`)
 
-- **PreToolUse Guard on `run_command`.** Antigravity CLI executes shell commands via `run_command`. Keyfob intercepts `run_command` before execution to block commands that would print secrets (`keyfob get`, `env`, `echo $TOKEN`, directly reading the store file), carry literal tokens, or execute group-protected tools without `keyfob run`.
+- **PreToolUse guard on `run_command` and `read_file`/`view_file`.** Antigravity CLI executes shell commands via `run_command` and reads files via `read_file` (or `view_file`). Keyfob intercepts `run_command` before execution to block commands that would print secrets (`keyfob get`, `env`, `echo $TOKEN`, directly reading the store file), carry literal tokens, or execute group-protected tools without `keyfob run`, and blocks direct file reads targeting keyfob's secret store or declared `deny_paths`.
+- **PreInvocation secret-paste capture.** When a prompt contains a `keyfob: <name> <token>` line or a recognised bare token, keyfob stores it via `keyfob capture` and terminates the turn before the model is called so you can resend the prompt without the secret value.
 - **Interactive approval for deletions.** Antigravity CLI natively supports interactive permission prompts via `{"decision": "ask"}` in its PreToolUse lifecycle, so commands like `keyfob rm` or `migrate --apply` prompt you for confirmation before executing.
 - **Plugin declarations discovery.** keyfob automatically discovers `keyfob.json` files in workspace plugins (`.agents/plugins/<plugin>/` or `.agent/plugins/<plugin>/`), installed global plugins (`~/.gemini/config/plugins/<plugin>/`), and personal declarations in `~/.config/keyfob/declarations.d/`.
 - **Doctor auditing.** `keyfob doctor` inspects Antigravity MCP server configurations (`~/.gemini/config/mcp_config.json`, project `mcp_config.json`, `.agents/mcp_config.json`) and agent settings for plaintext secrets.
@@ -187,7 +188,7 @@ remote server's headers are outside what keyfob can hand over.
 
 - It keeps tokens out of rc files, settings files and the environment of every process. With trusted local
   hooks, it intercepts a `keyfob:` line or recognised token before the model receives it. Claude rewrites the
-  prompt; Codex stores the value and blocks that submission so the user can resend without it.
+  prompt; Antigravity CLI and Codex store the value and block/terminate that turn so the user can resend without it.
 - It does not filter what a command run under `keyfob run` prints: a script that prints its key puts it in the
   conversation. A literal token that an agent writes into a Bash command is already in the transcript when the
   guard refuses it; the refusal stops it from running, not from being written.

@@ -176,6 +176,12 @@ fn guard_hook_speaks_claude_codes_json() {
     assert_eq!(ask("keyfob run demo -- demo-cli ping"), "");
     // anything else, or broken input, passes untouched
     assert_eq!(out(&e.run(&["guard"], Some(r#"{"tool_name":"Read","tool_input":{}}"#))), "");
+    assert_eq!(out(&e.run(&["guard"], Some(r#"{"tool_name":"Read","tool_input":{"file_path":"/tmp/readme.md"}}"#))), "");
+    let read_secret = serde_json::json!({
+        "tool_name": "Read",
+        "tool_input": { "file_path": e.home().join(".local/share/keyfob/secrets.json") }
+    });
+    assert!(out(&e.run(&["guard"], Some(&read_secret.to_string()))).contains("\"permissionDecision\":\"deny\""));
     assert_eq!(out(&e.run(&["guard"], Some("not json"))), "");
 }
 
@@ -219,6 +225,34 @@ fn guard_hook_speaks_antigravity_json() {
     assert!(group_denied["reason"].as_str().unwrap().contains("keyfob run demo --"));
 
     assert_eq!(check("run_command", "keyfob run demo -- demo-cli ping")["decision"], "allow");
+
+    // read_file / view_file targeting the secret store are denied; normal files are allowed
+    let read_secret = serde_json::json!({
+        "toolCall": {
+            "name": "read_file",
+            "args": { "Path": e.home().join(".local/share/keyfob/secrets.json") }
+        }
+    });
+    let read_denied: serde_json::Value = serde_json::from_str(&out(&e.run(&["guard"], Some(&read_secret.to_string())))).unwrap();
+    assert_eq!(read_denied["decision"], "deny");
+
+    let view_secret = serde_json::json!({
+        "toolCall": {
+            "name": "view_file",
+            "args": { "AbsolutePath": e.home().join(".local/share/keyfob/secrets.json") }
+        }
+    });
+    let view_denied: serde_json::Value = serde_json::from_str(&out(&e.run(&["guard"], Some(&view_secret.to_string())))).unwrap();
+    assert_eq!(view_denied["decision"], "deny");
+
+    let read_ok = serde_json::json!({
+        "toolCall": {
+            "name": "read_file",
+            "args": { "Path": "/tmp/readme.md" }
+        }
+    });
+    let read_allowed: serde_json::Value = serde_json::from_str(&out(&e.run(&["guard"], Some(&read_ok.to_string())))).unwrap();
+    assert_eq!(read_allowed["decision"], "allow");
 }
 
 #[test]
