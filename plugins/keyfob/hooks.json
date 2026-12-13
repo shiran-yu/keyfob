@@ -2,11 +2,11 @@
   "keyfob-guard": {
     "PreToolUse": [
       {
-        "matcher": "run_command|read_file|view_file",
+        "matcher": "run_command|read_file|view_file|grep_search|find_by_name|list_dir",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./hooks/agy_guard.py ./bin/keyfob",
+            "command": "python3 -S -B ./hooks/agy_guard.py ./bin/keyfob",
             "timeout": 15
           }
         ]
@@ -17,7 +17,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 ./hooks/agy_capture.py ./bin/keyfob",
+        "command": "python3 -S -B ./hooks/agy_capture.py ./bin/keyfob",
         "timeout": 60
       }
     ]

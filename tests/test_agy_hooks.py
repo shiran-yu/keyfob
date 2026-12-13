@@ -62,15 +62,17 @@ class ManifestAndHooksLayoutCase(unittest.TestCase):
         guard_groups = hooks["keyfob-guard"]["PreToolUse"]
         self.assertEqual(len(guard_groups), 1)
         matcher = re.compile(guard_groups[0]["matcher"])
-        self.assertIsNotNone(matcher.fullmatch("run_command"))
-        self.assertIsNotNone(matcher.fullmatch("read_file"))
-        self.assertIsNotNone(matcher.fullmatch("view_file"))
+        for tool_name in ("run_command", "read_file", "view_file", "grep_search", "find_by_name", "list_dir"):
+            self.assertIsNotNone(matcher.fullmatch(tool_name), tool_name)
+        guard_cmd = guard_groups[0]["hooks"][0]["command"]
+        self.assertTrue(guard_cmd.startswith("python3 -S -B ./hooks/agy_guard.py"), guard_cmd)
 
         capture_handlers = hooks["keyfob-capture"]["PreInvocation"]
         self.assertIsInstance(capture_handlers, list)
         self.assertEqual(len(capture_handlers), 1)
         self.assertEqual(capture_handlers[0]["type"], "command")
-        self.assertIn("agy_capture.py", capture_handlers[0]["command"])
+        capture_cmd = capture_handlers[0]["command"]
+        self.assertTrue(capture_cmd.startswith("python3 -S -B ./hooks/agy_capture.py"), capture_cmd)
 
 
 class AgyCaptureHookCase(unittest.TestCase):
@@ -279,6 +281,101 @@ class AgyGuardHookCase(unittest.TestCase):
                 env=env,
             )
             self.assertEqual(allowed_normal, {"decision": "allow"})
+
+            denied_grep = AGY_GUARD.handle(
+                {"cwd": ws, "toolCall": {"name": "grep_search", "args": {"Query": "sk-", "SearchPath": fake_data}}},
+                "keyfob",
+                unexpected,
+                env=env,
+            )
+            self.assertEqual(denied_grep["decision"], "deny")
+            self.assertIn("holds secrets", denied_grep["reason"])
+
+            denied_grep_decl = AGY_GUARD.handle(
+                {"cwd": ws, "toolCall": {"name": "grep_search", "args": {"Query": "KEY", "SearchPath": os.path.join(fake_home, ".secret-app", "keys.env")}}},
+                "keyfob",
+                unexpected,
+                env=env,
+            )
+            self.assertEqual(denied_grep_decl["decision"], "deny")
+
+            denied_list_dir = AGY_GUARD.handle(
+                {"cwd": ws, "toolCall": {"name": "list_dir", "args": {"DirectoryPath": fake_data}}},
+                "keyfob",
+                unexpected,
+                env=env,
+            )
+            self.assertEqual(denied_list_dir["decision"], "deny")
+
+            denied_find_by_name = AGY_GUARD.handle(
+                {"cwd": ws, "toolCall": {"name": "find_by_name", "args": {"SearchDirectory": fake_data, "Pattern": "*"}}},
+                "keyfob",
+                unexpected,
+                env=env,
+            )
+            self.assertEqual(denied_find_by_name["decision"], "deny")
+
+            allowed_grep_ws = AGY_GUARD.handle(
+                {"cwd": ws, "toolCall": {"name": "grep_search", "args": {"Query": "hello", "SearchPath": ws}}},
+                "keyfob",
+                unexpected,
+                env=env,
+            )
+            self.assertEqual(allowed_grep_ws, {"decision": "allow"})
+
+            allowed_list_ws = AGY_GUARD.handle(
+                {"cwd": ws, "toolCall": {"name": "list_dir", "args": {"DirectoryPath": ws}}},
+                "keyfob",
+                unexpected,
+                env=env,
+            )
+            self.assertEqual(allowed_list_ws, {"decision": "allow"})
+
+    def test_cli_stdlib_no_bytecode_dry_run_for_guard_and_capture(self):
+        import shutil
+
+        pycache = os.path.join(HOOKS, "__pycache__")
+        if os.path.isdir(pycache):
+            shutil.rmtree(pycache)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "home")
+            fake_data = os.path.join(fake_home, ".local", "share", "keyfob")
+            ws = os.path.join(tmp, "repo")
+            os.makedirs(fake_data)
+            os.makedirs(ws)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": fake_home,
+                "KEYFOB_DATA_DIR": fake_data,
+                "KEYFOB_NO_PLUGINS": "1",
+            }
+            res_guard = subprocess.run(
+                [sys.executable, "-S", "-B", "./hooks/agy_guard.py", "./bin/keyfob"],
+                cwd=PLUGIN,
+                input=json.dumps({"cwd": ws, "toolCall": {"name": "grep_search", "args": {"Query": "tok", "SearchPath": fake_data}}}),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res_guard.returncode, 0, res_guard.stderr)
+            self.assertEqual(json.loads(res_guard.stdout)["decision"], "deny")
+
+            res_capture = subprocess.run(
+                [sys.executable, "-S", "-B", "./hooks/agy_capture.py", "./bin/keyfob"],
+                cwd=PLUGIN,
+                input=json.dumps({"invocationNum": 0, "lastUserInput": "plain prompt"}),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res_capture.returncode, 0, res_capture.stderr)
+            self.assertEqual(json.loads(res_capture.stdout), {})
+            self.assertFalse(os.path.exists(pycache), "__pycache__ must not be created with -S -B")
 
     def test_unrelated_tool_is_allowed(self):
         def unexpected(*args, **kwargs):

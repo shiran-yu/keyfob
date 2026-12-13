@@ -3,7 +3,8 @@
 
 Guards `run_command` via `keyfob guard` (preserving AGY's native `deny`/`ask`
 decisions across both v0.2.0 and newer keyfob binaries) and blocks `read_file`
-/ `view_file` reads targeting keyfob's secret store or declared `deny_paths`.
+/ `view_file` / `grep_search` / `find_by_name` / `list_dir` calls targeting
+keyfob's secret store or declared `deny_paths`.
 """
 
 import json
@@ -14,7 +15,14 @@ import sys
 from agy_common import agy_env, find_protected_path, tilde
 
 
-READ_TOOLS = frozenset(("read_file", "view_file", "Read"))
+READ_TOOLS = frozenset((
+    "read_file",
+    "view_file",
+    "Read",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+))
 SHELL_TOOLS = frozenset(("run_command", "Bash"))
 
 
@@ -50,7 +58,18 @@ def adapt(output):
 def _extract_read_path(args):
     if not isinstance(args, dict):
         return None
-    for key in ("Path", "AbsolutePath", "TargetFile", "path", "file_path"):
+    for key in (
+        "Path",
+        "AbsolutePath",
+        "TargetFile",
+        "SearchPath",
+        "DirectoryPath",
+        "SearchDirectory",
+        "path",
+        "file_path",
+        "search_path",
+        "directory_path",
+    ):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             return val
