@@ -1,5 +1,5 @@
 {
-  "description": "keyfob: the Bash guard (PreToolUse), paste capture, the /keyfob panel and the keyfob_status tool",
+  "description": "keyfob: the Bash guard (PreToolUse), paste capture, the output filter, the /keyfob panel and the keyfob_status tool",
   "modules": ["./register.js"],
   "hooks": {
     "PreToolUse": [

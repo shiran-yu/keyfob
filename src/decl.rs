@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 // ------------------------------------------------------------------ index: what is stored, never a value
-pub fn index() -> Map<String, Value> {
-    util::load_json(&util::index_path()).and_then(|v| v["secrets"].as_object().cloned()).unwrap_or_default()
+pub fn index() -> R<Map<String, Value>> {
+    Ok(util::load_own(&util::index_path())?["secrets"].as_object().cloned().unwrap_or_default())
 }
 
 pub fn index_put(name: &str, meta: &[(&str, Option<Value>)]) -> R<()> {
-    let mut idx = index();
+    let mut idx = index()?;
     let mut rec = idx.get(name).and_then(|v| v.as_object().cloned()).unwrap_or_else(|| {
         let mut m = Map::new();
         m.insert("created".into(), json!(util::now()));
@@ -28,7 +28,7 @@ pub fn index_put(name: &str, meta: &[(&str, Option<Value>)]) -> R<()> {
 }
 
 pub fn index_drop(name: &str) -> R<()> {
-    let mut idx = index();
+    let mut idx = index()?;
     if idx.remove(name).is_some() {
         util::save_json(&util::index_path(), &json!({ "version": 1, "secrets": idx }))?;
     }
@@ -242,7 +242,6 @@ pub fn load() -> Decls {
                         d.problems.push(format!("{}: group {gname}: optional {var} is not one of its variables", util::tilde(&path)));
                     }
                 }
-                // old: d.groups.insert(gname.clone(), Group { env, description: ..., check: ..., require_for, source: ... });
                 d.groups.insert(gname.clone(), Group { env, description: s(&gv["description"]), check: gv["check"].clone(), require_for, optional, source: source.clone() });
             }
         }
@@ -263,13 +262,14 @@ pub fn expand_home(p: &str) -> PathBuf {
     }
 }
 
-/// Every environment variable a declaration or the index ties to a secret.
+/// Every environment variable a declaration or the index ties to a secret. For the guard, which goes on without a
+/// damaged index.
 pub fn secret_vars(d: &Decls) -> BTreeSet<String> {
     let mut v: BTreeSet<String> = d.secrets.values().map(|s| s.env.clone()).collect();
     for g in d.groups.values() {
         v.extend(g.env.keys().cloned());
     }
-    for rec in index().values() {
+    for rec in index().unwrap_or_default().values() {
         if let Some(e) = rec["env"].as_str() {
             v.insert(e.to_string());
         }
@@ -278,6 +278,6 @@ pub fn secret_vars(d: &Decls) -> BTreeSet<String> {
 }
 
 /// The variable a secret goes into by default: the one it was stored with, else its declaration's, else its name.
-pub fn env_for(name: &str, d: &Decls) -> String {
-    index().get(name).and_then(|r| r["env"].as_str().map(String::from)).or_else(|| d.secrets.get(name).map(|s| s.env.clone())).unwrap_or_else(|| default_env(name))
+pub fn env_for(name: &str, d: &Decls) -> R<String> {
+    Ok(index()?.get(name).and_then(|r| r["env"].as_str().map(String::from)).or_else(|| d.secrets.get(name).map(|s| s.env.clone())).unwrap_or_else(|| default_env(name)))
 }

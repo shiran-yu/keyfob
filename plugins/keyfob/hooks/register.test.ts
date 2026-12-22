@@ -196,3 +196,66 @@ test('bad input is refused before anything runs', async ($, on) => {
   expect((await ask($, { secret: 'ok-name', reason: '' })).error).toBeDefined()
   expect(t.runs.some((x: any) => x.argv[1] === 'request')).toBe(false)
 })
+
+// ------------------------------------------------------------------ the output filter on Bash
+
+/** A Bash tool that answers `ran`, above a stand-in `keyfob scrub` that knows VALUE as demo-key. */
+function shell(on: any, ran: any, scrub = (s: string) => ({ exitCode: 0, stdout: s.split(VALUE).join('[keyfob:demo-key]') })) {
+  const scrubs: any[] = []
+  on('process.run', async ($: any, e: any) => {
+    scrubs.push(e)
+    return { value: { stderr: '', isStdoutTruncated: false, isStderrTruncated: false, ...scrub(e.init.stdin) } }
+  })
+  on('tool.call', { tool: 'Bash' }, async () => ran)
+  return scrubs
+}
+
+const OK = { result: { stdout: 'key=' + VALUE, stderr: 'trace ' + VALUE, interrupted: false, isImage: false }, text: 'key=' + VALUE, ref: 1, context: ['a note'] }
+
+test('a stored value in the output of a Bash command is replaced before the model reads it', async ($, on) => {
+  const scrubs = shell(on, OK)
+  const r = await ($ as any).tool.call({ tool: 'Bash', command: 'sh job.sh' })
+  expect(r.result).toEqual({ stdout: 'key=[keyfob:demo-key]', stderr: 'trace [keyfob:demo-key]', interrupted: false, isImage: false })
+  expect(r.context).toEqual(['a note'])
+  expect(JSON.stringify(r)).not.toContain(VALUE)
+  expect(JSON.stringify(scrubs.map((s) => s.argv))).not.toContain(VALUE)
+})
+
+test('a failed Bash command is filtered too and stays an error', async ($, on) => {
+  shell(on, { isError: true, result: 'Error: Exit code 3\nkey=' + VALUE, text: 'Exit code 3\nkey=' + VALUE, ref: 1 })
+  const r = await ($ as any).tool.call({ tool: 'Bash', command: 'sh job.sh' })
+  expect(r.deny).toBe('Exit code 3\nkey=[keyfob:demo-key]')
+  expect(JSON.stringify(r)).not.toContain(VALUE)
+})
+
+test('Bash output without a stored value keeps the result it had, and an empty one runs nothing', async ($, on) => {
+  const plain = { result: { stdout: 'all 12 tests pass', stderr: '', interrupted: false }, text: 'all 12 tests pass', ref: 1 }
+  const scrubs = shell(on, plain)
+  expect(await ($ as any).tool.call({ tool: 'Bash', command: 'make test' })).toEqual(plain)
+  expect(scrubs.length).toBe(1)                          // stdout only
+})
+
+test('the text of a file is filtered when Claude reads it: a kept output, or one a command was sent to', async ($, on) => {
+  const scrubs = shell(on, null)
+  const file = { filePath: '', content: 'key=' + VALUE + '\ndone', numLines: 2, startLine: 1, totalLines: 2 }
+  let answer: any = { result: { type: 'text', file }, text: file.content, ref: 1 }
+  on('tool.call', { tool: 'Read' }, async () => answer)
+  for (const file_path of ['/home/u/.claude/projects/p/s/tool-results/b1.txt', '/tmp/claude-1000/p/s/tasks/b2.output', '/home/u/code/out.json']) {
+    const r = await ($ as any).tool.call({ tool: 'Read', file_path })
+    expect(r.result).toEqual({ type: 'text', file: { ...file, content: 'key=[keyfob:demo-key]\ndone' } })
+    expect(JSON.stringify(r)).not.toContain(VALUE)
+  }
+  // a file without a stored value, and what is not text, keep the result they had
+  for (answer of [{ result: { type: 'text', file: { ...file, content: 'notes' } }, text: 'notes', ref: 1 }, { result: { type: 'image', file: { base64: 'x' } }, text: '', ref: 1 }]) {
+    expect(await ($ as any).tool.call({ tool: 'Read', file_path: '/home/u/code/notes.md' })).toEqual(answer)
+  }
+  expect(scrubs.length).toBe(4)
+})
+
+test('when keyfob scrub fails or its answer is cut, the output is left as it is', async ($, on) => {
+  let answer: any
+  shell(on, OK, () => answer)
+  for (answer of [{ exitCode: 2, stdout: '' }, { exitCode: 0, stdout: 'key=', isStdoutTruncated: true }]) {
+    expect(await ($ as any).tool.call({ tool: 'Bash', command: 'sh job.sh' })).toEqual(OK)
+  }
+})

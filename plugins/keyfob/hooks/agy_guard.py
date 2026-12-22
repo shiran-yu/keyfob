@@ -115,7 +115,7 @@ def handle(event, keyfob, runner=subprocess.run, env=None):
         return {"decision": "allow"}
 
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}, separators=(",", ":"))
-    run_env = agy_env(event=event, hook_host=None, base_env=env)
+    run_env = agy_env(event=event, base_env=env)
     try:
         completed = runner(
             [keyfob, "guard"],

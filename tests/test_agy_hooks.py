@@ -28,6 +28,7 @@ class ManifestAndHooksLayoutCase(unittest.TestCase):
     def test_plugin_json_has_sibling_openai_and_google_extensions(self):
         with open(os.path.join(PLUGIN, "plugin.json"), "r", encoding="utf-8") as handle:
             manifest = json.load(handle)
+        self.assertNotIn("$schema", manifest)  # with it Codex registers none of the hooks
         extensions = manifest.get("extensions")
         self.assertIsInstance(extensions, dict)
         self.assertIn("com.openai", extensions)
@@ -202,7 +203,7 @@ class AgyGuardHookCase(unittest.TestCase):
 
         def run_deny(argv, **kwargs):
             self.assertEqual(argv, ["keyfob", "guard"])
-            self.assertNotIn("KEYFOB_HOOK_HOST", kwargs["env"])
+            self.assertEqual(kwargs["env"]["KEYFOB_HOOK_HOST"], "antigravity")  # nothing filters output here
             payload = json.loads(kwargs["input"])
             self.assertEqual(payload, {"tool_name": "Bash", "tool_input": {"command": "keyfob get x"}})
             return Completed(deny_out)

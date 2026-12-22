@@ -47,7 +47,7 @@
           "require_for": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "Regexes over a Bash command. Once the group is complete, a matching command that is not run under `keyfob run <group> --` is refused, with that fix in the message."
+            "description": "Regexes over a Bash command, matched from its first word (without its folder, and without `nice`, `uv run` and the like in front). Once the group is complete, a matching command that is not run under `keyfob run <group> --` is refused, with that fix in the message."
           },
           "check": {
             "description": "How `keyfob check --live` asks the service whether the secrets still work.",

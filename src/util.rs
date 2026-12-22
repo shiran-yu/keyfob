@@ -2,6 +2,7 @@
 
 use base64::Engine;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -96,6 +97,32 @@ pub fn load_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
+/// One of keyfob's own files, `{ "secrets": {...} }`; empty if there is none. One that is there but damaged is an
+/// error, so that no caller writes over it.
+pub fn load_own(path: &Path) -> R<Value> {
+    if !path.try_exists()? {
+        return Ok(serde_json::json!({ "secrets": {} }));
+    }
+    match load_json(path) {
+        Some(v) if v["secrets"].is_object() => Ok(v),
+        _ => fail(format!("{} is damaged or unreadable: repair it, or move it away to start a new one", tilde(path))),
+    }
+}
+
+/// The one lock for keyfob's own files: hold it from load to save. Dropping it lets go.
+pub fn lock() -> R<fs::File> {
+    let dir = data_dir();
+    if !dir.is_dir() {
+        make_private_dir(&dir)?;
+    }
+    let f = fs::OpenOptions::new().create(true).append(true).open(dir.join(".lock"))?;
+    match f.lock() {
+        // some cluster file systems have no locks: go on without
+        Err(e) if !matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::ENOLCK | libc::ENOTSUP)) => Err(e.into()),
+        _ => Ok(f),
+    }
+}
+
 /// Write JSON atomically with mode 0600 in a 0700 folder.
 pub fn save_json(path: &Path, value: &Value) -> R<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -147,6 +174,97 @@ pub fn decode(stored: &str) -> Option<Secret> {
     }
 }
 
+/// A regex for `value` as URLs, JSON, `repr`, HTML, CSV and a shell trace write it: each sign plain, after
+/// backslashes, `%XX`, `\uXXXX`, `&#NN;` or as its own of these writes it.
+pub fn escaped_form(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                return c.to_string();
+            }
+            let percent: String = c.to_string().bytes().map(|b| format!("%{b:02x}")).collect();
+            let unicode: String = c.encode_utf16(&mut [0; 2]).iter().map(|u| format!(r"\\+u{u:04x}")).collect();
+            let own = match c {
+                ' ' => r"|\+",
+                '&' => r"|\\*&amp;",
+                '<' => r"|\\*&lt;",
+                '>' => r"|\\*&gt;",
+                '"' => r#"|\\*&quot;|"""#,
+                '\'' => r#"|\\*&apos;|''|'\\''|'"'"'"#,
+                _ => "",
+            };
+            format!(r"(\\*{}|(?i:{percent}|{unicode}|\\*&#0*{1};|\\*&#x0*{1:x};){own})", regex::escape(&c.to_string()), c as u32)
+        })
+        .collect()
+}
+
+/// `value` as a URL holds it.
+pub fn percent_form(value: &str) -> String {
+    value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Less than two changes between small letters, capitals, digits and odd signs: `https://`, `Password`, `sk-ant-api03-`.
+pub fn like_words(text: &str) -> bool {
+    let read = |(i, part): (usize, &str)| match part.get(..2).and_then(|x| u8::from_str_radix(x, 16).ok()) {
+        Some(b) if i > 0 => [&[b], &part.as_bytes()[2..]].concat(), // `%2F` is a slash
+        _ => part.as_bytes().to_vec(),
+    };
+    let kind = |b: u8| match b {
+        b'a'..=b'z' => 0,
+        b'A'..=b'Z' => 1,
+        b'0'..=b'9' => 2,
+        _ => 3,
+    };
+    let kinds: Vec<_> = text.split('%').enumerate().flat_map(read).filter(|b| !b"-_./:@?=&+, \n".contains(b)).map(kind).collect();
+    kinds.windows(2).filter(|k| k[0] != k[1]).count() < 2
+}
+
+/// `text` without the runs of `min` or more bytes that it shares with one of `forms` (a form, what to put there),
+/// except those that `keep` keeps. `seen` is `text`, byte for byte, in the letters that the forms use.
+pub fn cut_runs(text: &str, seen: &str, min: usize, forms: &[(Secret, &str)], keep: fn(&str) -> bool) -> String {
+    let seen = seen.as_bytes();
+    let mut grams: HashMap<&[u8], &str> = HashMap::new();
+    for (form, mark) in forms {
+        for gram in form.as_bytes().windows(min) {
+            grams.entry(gram).or_insert(mark);
+        }
+    }
+    let (mut out, mut done, mut at) = (String::new(), 0, 0);
+    while at + min <= seen.len() {
+        let Some(mark) = grams.get(&seen[at..at + min]) else {
+            at += 1;
+            continue;
+        };
+        let (mut from, mut to) = (at, at + min);
+        while to < seen.len() && grams.contains_key(&seen[to + 1 - min..=to]) {
+            to += 1;
+        }
+        at = to;
+        while !text.is_char_boundary(from) {
+            from += 1;
+        }
+        while !text.is_char_boundary(to) {
+            to -= 1;
+        }
+        if !keep(&text[from..to]) {
+            out.push_str(&text[done..from]);
+            out.push_str(mark);
+            done = to;
+        }
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+/// The part of any base64 text around `value` that `value` alone decides, for its three places in a group of bytes.
+pub fn base64_parts(value: &str) -> [String; 3] {
+    [0, 1, 2].map(|before| {
+        let bytes = [&[0; 2][..before], value.as_bytes()].concat();
+        base64::engine::general_purpose::STANDARD.encode(&bytes)[(before * 8).div_ceil(6)..bytes.len() * 8 / 6].to_string()
+    })
+}
+
 pub fn now() -> String {
     let t = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -195,11 +313,19 @@ pub fn default_env(name: &str) -> String {
 
 /// Does a variable name look like it holds a secret? (`SSH_AUTH_SOCK`, `XAUTHORITY`, `OLDPWD`, `KEYTIMEOUT`: no.)
 pub fn secret_like_var(var: &str) -> bool {
-    let up = var.to_ascii_uppercase();
+    let mut up = var.to_ascii_uppercase();
+    for harmless in ["TOKENIZER", "TOKEN_COUNT", "TOKEN_LIMIT", "TOKEN_LEN"] {
+        up = up.replace(harmless, "");
+    }
+    // MAX_TOKENS is a count; TOKENS and GITHUB_TOKENS need not be
+    let counts = ["MAX", "MIN", "NUM", "N", "TOTAL", "INPUT", "OUTPUT", "PROMPT", "COMPLETION", "CONTEXT", "PER"];
+    if up.split('_').any(|p| counts.contains(&p)) {
+        up = up.replace("TOKENS", "");
+    }
     ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY"].iter().any(|w| up.contains(w))
         || up.ends_with("_KEY")
         || up.ends_with("_PASS")
-        || up == "KEY"
+        || (up == "KEY" && var != "key") // `key` is a loop variable
 }
 
 // ------------------------------------------------------------------ options

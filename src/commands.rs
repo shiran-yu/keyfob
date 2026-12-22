@@ -121,6 +121,8 @@ fn add(args: &[String]) -> R<()> {
         }
     }
     let st = store::open()?;
+    let _lock = util::lock()?;
+    decl::index()?; // damaged: stop before the store changes
     st.put(name, &value)?;
     decl::index_put(
         name,
@@ -162,11 +164,9 @@ fn request(args: &[String]) -> R<()> {
     }
     let env = o.get("--env").cloned().unwrap_or_else(|| default_env(name));
     let path = util::config_dir().join("declarations.d").join(format!("{REQUESTED}.json"));
-    let mut doc = util::load_json(&path).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+    let _lock = util::lock()?;
+    let mut doc = util::load_own(&path)?;
     doc["name"] = json!(REQUESTED);
-    if !doc["secrets"].is_object() {
-        doc["secrets"] = json!({});
-    }
     let mut entry = json!({ "env": env, "description": reason });
     if let Some(ob) = o.get("--obtain").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         entry["obtain"] = json!(ob);
@@ -214,7 +214,9 @@ fn rm(args: &[String]) -> R<()> {
             return fail_code(1, "kept");
         }
     }
-    let gone = store::open()?.delete(name)?;
+    let st = store::open()?;
+    let _lock = util::lock()?;
+    let gone = st.delete(name)?;
     decl::index_drop(name)?;
     println!("{}", if gone { format!("deleted {name}") } else { format!("{name} was not stored; its index entry is cleared") });
     Ok(())
@@ -228,13 +230,14 @@ fn rename(args: &[String]) -> R<()> {
     check_name(old)?;
     check_name(new)?;
     let st = store::open()?;
+    let _lock = util::lock()?;
+    let meta = decl::index()?.get(old).cloned().unwrap_or(Value::Null);
     let Some(v) = st.get(old)? else { return fail_code(1, format!("no secret named {old}")) };
     if st.get(new)?.is_some() {
         return fail(format!("{new} already exists; remove it first"));
     }
     st.put(new, &v)?;
     st.delete(old)?;
-    let meta = decl::index().get(old).cloned().unwrap_or(Value::Null);
     decl::index_drop(old)?;
     decl::index_put(new, &[("backend", Some(json!(st.name()))), ("env", meta.get("env").cloned()), ("note", meta.get("note").cloned()), ("length", meta.get("length").cloned())])?;
     println!("renamed {old} to {new}");
@@ -255,7 +258,7 @@ fn resolve(specs: &[String], d: &Decls) -> R<Vec<(String, String)>> {
             pairs.extend(g.env.iter().map(|(v, s)| (v.clone(), s.clone())));
         } else {
             check_name(spec)?;
-            pairs.push((decl::env_for(spec, d), spec.clone()));
+            pairs.push((decl::env_for(spec, d)?, spec.clone()));
         }
     }
     Ok(pairs)
@@ -283,6 +286,14 @@ fn run(args: &[String]) -> R<()> {
     for (var, name) in &pairs {
         match st.get(name)? {
             Some(v) => {
+                // scrub goes by the index: put back a name it lacks (file moved away, old Keychain item)
+                let known = decl::index().and_then(|idx| match idx.contains_key(name) {
+                    true => Ok(()),
+                    false => util::lock().and_then(|_lock| decl::index_put(name, &[("backend", Some(json!(st.name()))), ("length", Some(json!(v.chars().count())))])),
+                });
+                if let Err(e) = known {
+                    eprintln!("keyfob: {name} is not in the index, so `keyfob scrub` would miss it: {}", e.msg);
+                }
                 cmd.env(var, v.as_str());
             }
             None if optional.contains(var) => {} // an optional member: the command runs without it
@@ -296,7 +307,6 @@ fn run(args: &[String]) -> R<()> {
             Some(o) => format!("{m} (get one at {o})"),
             None => m.clone(),
         }).collect();
-        // old: ... Store each once: paste `keyfob: <name> <token>` into Claude Code, or run `keyfob add <name>` ...
         return fail_code(3, format!("missing {}. Store each once: in Claude Code, Claude asks with keyfob_request and /keyfob opens on it (or open /keyfob yourself); in a terminal, `keyfob add <name>`", hints.join(", ")));
     }
     let mut active: BTreeSet<String> = std::env::var("KEYFOB_ACTIVE").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
@@ -321,7 +331,7 @@ struct Row {
 
 fn collect(st: &dyn Store) -> R<(Decls, BTreeSet<String>, Vec<Row>)> {
     let d = decl::load();
-    let idx = decl::index();
+    let idx = decl::index()?;
     let names: BTreeSet<String> = idx.keys().cloned().chain(d.secrets.keys().cloned()).collect();
     let mut have = BTreeSet::new();
     for n in &names {
@@ -334,25 +344,24 @@ fn collect(st: &dyn Store) -> R<(Decls, BTreeSet<String>, Vec<Row>)> {
         .map(|n| {
             let sd = d.secrets.get(n);
             let i = idx.get(n).cloned().unwrap_or(Value::Null);
-            Row {
+            Ok(Row {
                 name: n.clone(),
                 stored: have.contains(n),
-                env: decl::env_for(n, &d),
+                env: decl::env_for(n, &d)?,
                 declared_by: sd.map(|s| s.source.clone()).unwrap_or_default(),
                 description: sd.map(|s| s.description.clone()).unwrap_or_default(),
                 obtain: sd.map(|s| s.obtain.clone()).unwrap_or_default(),
                 note: i["note"].as_str().unwrap_or_default().to_string(),
                 updated: i["updated"].as_str().unwrap_or_default().to_string(),
-            }
+            })
         })
-        .collect();
+        .collect::<R<_>>()?;
     Ok((d, have, rows))
 }
 
 fn group_status(d: &Decls, have: &BTreeSet<String>) -> Map<String, Value> {
     let mut out = Map::new();
     for (name, g) in &d.groups {
-        // old: let missing: BTreeSet<&String> = g.env.values().filter(|s| !have.contains(*s)).collect();
         let missing: BTreeSet<&String> = g.env.iter().filter(|(v, s)| !g.optional.contains(*v) && !have.contains(*s)).map(|(_, s)| s).collect();
         let optional_missing: BTreeSet<&String> = g.env.iter().filter(|(v, s)| g.optional.contains(*v) && !have.contains(*s)).map(|(_, s)| s).collect();
         out.insert(
@@ -520,7 +529,7 @@ fn which(args: &[String]) -> R<()> {
             hits.push(format!("group {gname}, secret {s} (declared by {})", g.source));
         }
     }
-    for (name, rec) in decl::index() {
+    for (name, rec) in decl::index()? {
         if rec["env"].as_str() == Some(var.as_str()) {
             hits.push(format!("secret {name} (stored with --env)"));
         }
@@ -609,7 +618,7 @@ fn plaintext_hits() -> Vec<Value> {
                 }
             }
             for (k, v) in cfg["headers"].as_object().into_iter().flatten() {
-                let credential = k.eq_ignore_ascii_case("authorization") || util::secret_like_var(&k.replace('-', "_"));
+                let credential = k.eq_ignore_ascii_case("authorization") || util::secret_like_var(&k.replace('-', "_").to_uppercase());
                 if credential && v.as_str().map(|s| s.len() >= 16 && !s.contains("${")).unwrap_or(false) {
                     hits.push(json!({ "file": format!("~/.claude.json mcpServers.{name}.headers"), "line": null, "var": k }));
                 }
@@ -639,7 +648,7 @@ fn plaintext_hits() -> Vec<Value> {
                     }
                 }
                 for (k, v) in cfg["headers"].as_object().into_iter().flatten() {
-                    let credential = k.eq_ignore_ascii_case("authorization") || util::secret_like_var(&k.replace('-', "_"));
+                    let credential = k.eq_ignore_ascii_case("authorization") || util::secret_like_var(&k.replace('-', "_").to_uppercase());
                     if credential && v.as_str().map(|s| s.len() >= 16 && !s.contains("${")).unwrap_or(false) {
                         hits.push(json!({ "file": format!("{} mcpServers.{name}.headers", util::tilde(&mcp_file)), "line": null, "var": k }));
                     }
@@ -720,6 +729,8 @@ fn migrate(args: &[String]) -> R<()> {
         match old.read_service(&format!("{prefix}{n}"))? {
             None => println!("· {n}: nothing under {prefix}{n}"),
             Some(v) if o.contains_key("--apply") => {
+                let _lock = util::lock()?;
+                decl::index()?;
                 st.put(n, &v)?;
                 decl::index_put(n, &[("backend", Some(json!("keychain"))), ("note", Some(json!(format!("migrated from {prefix}")))), ("length", Some(json!(v.chars().count())))])?;
                 println!("✓ {n} copied (the old item stays until you delete it in Keychain Access)");
@@ -775,12 +786,17 @@ fn capture(args: &[String]) -> R<()> {
             st = Some(store::open()?);
         }
         let s = st.as_ref().unwrap();
-        match s.put(&name, &value) {
-            Ok(()) => {
-                let env = var.clone().or_else(|| d.secrets.get(&name).map(|x| x.env.clone()));
-                decl::index_put(&name, &[("backend", Some(json!(s.name()))), ("env", env.map(|e| json!(e))), ("note", Some(json!("pasted into Claude Code"))), ("length", Some(json!(value.chars().count())))])?;
+        let saved = util::lock().and_then(|_lock| {
+            decl::index()?;
+            s.put(&name, &value)?;
+            let env = var.clone().or_else(|| d.secrets.get(&name).map(|x| x.env.clone()));
+            decl::index_put(&name, &[("backend", Some(json!(s.name()))), ("env", env.map(|e| json!(e))), ("note", Some(json!("pasted into Claude Code"))), ("length", Some(json!(value.chars().count())))])?;
+            decl::env_for(&name, &d)
+        });
+        match saved {
+            Ok(env) => {
                 out.push_str(&format!("keyfob: {name} [stored in keyfob]"));
-                stored.push(json!({ "name": name, "env": decl::env_for(&name, &d), "length": value.chars().count() }));
+                stored.push(json!({ "name": name, "env": env, "length": value.chars().count() }));
             }
             Err(e) => {
                 out.push_str(&format!("keyfob: {name} [not stored: {}]", e.msg));
@@ -803,20 +819,25 @@ fn capture(args: &[String]) -> R<()> {
                 st = Some(store::open()?);
             }
             let s = st.as_ref().unwrap();
-            let idx = decl::index();
-            let name = if !declared.is_empty() && !idx.contains_key(declared) {
-                declared.clone()
-            } else {
-                (1..).map(|n| format!("pasted-{n}")).find(|n| !idx.contains_key(n)).unwrap()
-            };
-            let replaced = match s.put(&name, &tok) {
-                Ok(()) => {
-                    decl::index_put(&name, &[("backend", Some(json!(s.name()))), ("note", Some(json!("found in a message to Claude Code"))), ("length", Some(json!(tok.chars().count())))])?;
+            // the free name is chosen under the lock, so that two messages never take the same one
+            let saved = util::lock().and_then(|_lock| {
+                let idx = decl::index()?;
+                let name = if !declared.is_empty() && !idx.contains_key(declared) {
+                    declared.clone()
+                } else {
+                    (1..).map(|n| format!("pasted-{n}")).find(|n| !idx.contains_key(n)).unwrap()
+                };
+                s.put(&name, &tok)?;
+                decl::index_put(&name, &[("backend", Some(json!(s.name()))), ("note", Some(json!("found in a message to Claude Code"))), ("length", Some(json!(tok.chars().count())))])?;
+                Ok(name)
+            });
+            let replaced = match saved {
+                Ok(name) => {
                     pending.push(json!({ "name": name, "length": tok.chars().count(), "declared": !declared.is_empty() }));
                     format!("[keyfob:{name}]")
                 }
                 Err(e) => {
-                    failed.push(json!({ "name": name, "error": e.msg }));
+                    failed.push(json!({ "name": if declared.is_empty() { "pasted" } else { declared }, "error": e.msg }));
                     "[keyfob: a token was here; not stored]".to_string()
                 }
             };
@@ -833,19 +854,49 @@ fn scrub(args: &[String]) -> R<()> {
     let mut text = Secret::new(String::new());
     std::io::stdin().read_to_string(&mut text)?;
     let mut vals: Vec<(Secret, String)> = vec![];
-    for name in decl::index().keys() {
+    for name in decl::index()?.keys() {
         if let Some(v) = st.get(name)? {
-            if v.chars().count() >= 8 {
-                vals.push((v, name.clone()));
-            }
+            vals.push((v, name.clone()));
         }
     }
     vals.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
-    for (v, name) in &vals {
-        if text.contains(v.as_str()) {
-            *text = text.replace(v.as_str(), &format!("[keyfob:{name}]"));
+    let vals: Vec<(Secret, String)> = vals.into_iter().map(|(v, name)| (v, format!("[keyfob:{name}]"))).collect();
+    let one_line = Secret::new(text.replace(['\r', '\n'], "").replace("\\n", "")); // `base64` breaks its lines
+    for (v, mark) in &vals {
+        *text = text.replace(util::encode(v).as_str(), mark); // as the file store and the Keychain hold it
+        if v.chars().count() < 8 {
+            continue;
+        }
+        *text = text.replace(v.as_str(), mark);
+        // the regexes are slow: only where a part that no form changes is there
+        let mut forms = vec![];
+        if text.contains(v.split(|c: char| !c.is_ascii_alphanumeric()).max_by_key(|p| p.len()).unwrap_or("")) {
+            forms.push(util::escaped_form(v));
+        }
+        for (before, part) in util::base64_parts(v).iter().enumerate() {
+            if one_line.contains(part) || one_line.contains(&part.replace('+', "-").replace('/', "_")) {
+                let letters: Vec<String> = part.chars().map(|c| if c == '+' { "[+-]".into() } else if c == '/' { "[/_]".into() } else { c.to_string() }).collect();
+                // the letter on each side, only if it holds bits of this value
+                let side = |shared: bool| if shared { "[A-Za-z0-9+/_-]?" } else { "" };
+                forms.push(format!("{}{}{}={{0,2}}", side(before > 0), letters.join(r"(?:\r?\n|\\n)?"), side((before + v.len()) % 3 != 0)));
+            }
+        }
+        for re in forms.iter().filter_map(|f| Regex::new(f).ok()) {
+            *text = re.replace_all(&text, regex::NoExpand(mark)).into_owned();
         }
     }
+    // then the parts of a value, also in base64 and hex; last, so that one secret does not break up another like it
+    let (mut plain, mut b64, mut hex) = (vec![], vec![], vec![]);
+    for (v, mark) in vals.iter().filter(|(v, _)| v.chars().count() >= 8) {
+        // the header of a JWT is the same in many others
+        let own = v.split_once('.').filter(|_| v.starts_with("eyJ")).map_or(v.as_str(), |(_, rest)| rest);
+        plain.extend([own.to_string(), util::percent_form(own)].map(|f| (Secret::new(f), mark.as_str())));
+        b64.extend(util::base64_parts(v).map(|f| (Secret::new(f), mark.as_str())));
+        hex.push((Secret::new(v.bytes().map(|b| format!("{b:02x}")).collect()), mark.as_str()));
+    }
+    *text = util::cut_runs(&text, &text, 8, &plain, util::like_words);
+    *text = util::cut_runs(&text, &text.replace('-', "+").replace('_', "/"), 11, &b64, |_| false);
+    *text = util::cut_runs(&text, &text.to_ascii_lowercase(), 16, &hex, |_| false);
     std::io::stdout().write_all(text.as_bytes())?;
     Ok(())
 }

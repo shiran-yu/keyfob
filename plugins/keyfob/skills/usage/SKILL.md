@@ -18,7 +18,9 @@ running commands; use a `keyfob` already on `PATH` only when it is the same inst
    - several: `keyfob run t212-isa binance -- python3 collector.py`
 2. **Never put a value where it would be printed or kept**: no `keyfob get`, no `env`/`printenv`, no
    `echo $TOKEN`, no literal token in a command or a file. The guard refuses these and says what to do
-   instead; do that. To test that a variable is set: `[ -n "$VAR" ] && echo set`.
+   instead; do that. To test that a variable is set: `[ -n "$VAR" ] && echo set`. In Claude Code a stored
+   value that a command prints anyway, or that is in a file you read, is shown as `[keyfob:<name>]`; never use that
+   text as the value or write it into a file.
 3. **Scripts read secrets from the environment** (`os.environ["S2_API_KEY"]`), never from a file path or an
    argument, and never print them.
 4. **The user adds a secret, not you. Never ask for its value in normal chat.** Use a stable name such as
@@ -26,7 +28,7 @@ running commands; use a `keyfob` already on `PATH` only when it is the same inst
    - **In Antigravity CLI (`agy`)**, run `keyfob request <name> --env <VAR> --reason <text> [--obtain <URL>]`,
      then ask the user to run `keyfob add <name> --env <VAR>` in their own terminal. After they confirm it is stored,
      verify with `keyfob ls --json` and proceed under `keyfob run`. The `PreToolUse` hook guards `run_command` and
-     `read_file`/`view_file` against token exposure and enforces `keyfob run` for declared groups; the `PreInvocation`
+     the file tools (`read_file`, `view_file`, `grep_search`, `find_by_name`, `list_dir`) against token exposure and enforces `keyfob run` for declared groups; the `PreInvocation`
      hook captures pasted `keyfob:` lines or recognised tokens and terminates the turn before the model is called.
    - **In Codex**, run `keyfob request <name> --env <VAR> --reason <text> [--obtain <URL>]`, then ask the user
      to run `keyfob add <name> --env <VAR>` in their own terminal. After they say it is stored, verify with
@@ -84,7 +86,8 @@ workspace `.agents/plugins/`). Schema: `schema/keyfob.schema.json` here.
 ```
 
 `require_for`: once the group is complete, a Bash command matching one of the regexes that is not run under
-`keyfob run <group> --` is refused, with the fix in the message. `check`: `http` (with `${VAR}` in the URL or
+`keyfob run <group> --` is refused, with the fix in the message. A regex must match from the command's first word
+(its folder removed), so a name in an `echo` or a heredoc does not count. `check`: `http` (with `${VAR}` in the URL or
 headers, or `basic: [USER_VAR, PASS_VAR]`) or `command` (`argv`, exit 0 means the secrets work).
 `optional`: variables of `env` that `keyfob run <group>` passes when stored and skips when not, so a script
 that uses a key when it has one runs either way; they never make the group incomplete.

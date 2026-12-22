@@ -1,8 +1,8 @@
 [package]
 name = "keyfob"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 description = "API tokens for your shell, your scripts and Claude Code: kept in the OS keystore (or a 0600 file on servers) and handed to one command at a time"
 license = "CC-BY-NC-SA-4.0"
 repository = "https://github.com/shiran-yu/keyfob"

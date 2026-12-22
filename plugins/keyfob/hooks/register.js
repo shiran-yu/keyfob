@@ -3,6 +3,8 @@
 //                   stored by `keyfob capture` before it enters the conversation; the model and the transcript
 //                   get the message with each value replaced, plus a note of what was stored. If storing
 //                   fails the message is not sent at all, so a token never slips through.
+//   output filter   what a Bash command prints goes through `keyfob scrub` before the model and the transcript
+//                   get it, and so does the text of a file that Read opens; if that fails, it stays as it is.
 //   /keyfob         a panel: what is needed (Claude's requests first, then what plugins declare) and what is
 //                   stored; a masked field stores a value without it ever becoming a message.
 //   keyfob_status   a tool for the model: names, groups, completeness; never a value.
@@ -69,6 +71,13 @@ function captureNotes(c) {
   for (const p of c.pending || []) notes.push('A token in this message was stored by keyfob as ' + p.name + ' and replaced by [keyfob:' + p.name + ']. Ask the user what it is for, then name it: `keyfob rename ' + p.name + ' <name>`.')
   for (const f of c.failed || []) notes.push('keyfob could not store ' + f.name + ' (' + f.error + '); its value was removed from the message. Ask the user to paste it again or run `keyfob add ' + f.name + '` in their terminal.')
   return notes.join('\n')
+}
+
+async function scrub($, text) {
+  if (!text) return text
+  const r = await kf($, ['scrub'], { stdin: text, timeoutMs: 15000 })
+  if (r.exitCode !== 0 || r.isStdoutTruncated) throw new Error('keyfob scrub failed')
+  return r.stdout
 }
 
 /**
@@ -140,7 +149,6 @@ export function register(on) {
     try {
       await $.tool.register({
         name: 'keyfob_status',
-        // old: ...; the user adds a token by pasting `keyfob: <name> <token>` into the chat.
         description: 'keyfob holds the API tokens (names only, never values). Returns the storage in use, every secret stored or declared by a plugin, each declared group and whether it is complete, and with live=true whether each service still accepts its secrets. Call it before running a command that needs an API token, or when one fails with 401/403. Run such commands as `keyfob run <group|name> -- <command>`; to get a missing one, call keyfob_request.',
         inputSchema: { type: 'object', properties: { live: { type: 'boolean', description: 'also ask each service whether its secrets still work (slower)' } } },
       })
@@ -185,6 +193,31 @@ export function register(on) {
     report = null
     return next({ ...e, text: c.text, context: [...(e.context || []), captureNotes(c)] })
   }).catch(($, e, next) => next.called ? next(e) : { drop: 'keyfob failed while checking this message for tokens, so it was not sent. Send it again, or store the token with /keyfob.' })
+
+  // not tool.run: Claude Code before 2.1.326 does not know it and refuses the whole module
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const ran = await next(e)
+    try {
+      if (ran.isError) {
+        const text = await scrub($, ran.text)
+        return text === ran.text ? ran : { deny: text }   // deny: the only changed answer that stays an error
+      }
+      const { stdout, stderr } = ran.result
+      const [cleanOut, cleanErr] = await Promise.all([scrub($, stdout), scrub($, stderr)])
+      return cleanOut === stdout && cleanErr === stderr ? ran : { result: { ...ran.result, stdout: cleanOut, stderr: cleanErr }, context: ran.context }
+    } catch (err) { return ran }
+  })
+
+  // any file may hold the output of a command: a kept one, a background one, or `> out.json`
+  on('tool.call', { tool: 'Read' }, async ($, e, next) => {
+    const ran = await next(e)
+    try {
+      if (ran.result.type !== 'text') return ran
+      const file = ran.result.file
+      const content = await scrub($, file.content)
+      return content === file.content ? ran : { result: { ...ran.result, file: { ...file, content } }, context: ran.context }
+    } catch (err) { return ran }
+  })
 
   on('command.run', { command: 'keyfob' }, async ($) => {
     await $.ui.open({ id: PANE, title: 'keyfob', focus: true })

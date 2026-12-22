@@ -114,10 +114,7 @@ def agy_env(event=None, hook_host="antigravity", base_env=None):
     paths = agy_plugin_declaration_paths(event=event, env=env)
     if paths:
         env["KEYFOB_DECLARATIONS"] = os.pathsep.join(paths)
-    if hook_host is None:
-        env.pop("KEYFOB_HOOK_HOST", None)
-    else:
-        env["KEYFOB_HOOK_HOST"] = hook_host
+    env["KEYFOB_HOOK_HOST"] = hook_host
     return env
 
 

@@ -7,7 +7,7 @@
 Store a token once, let a command receive it for one run, and export nothing into your shell. Claude Code
 includes a masked `/keyfob` panel; Antigravity CLI and Codex use the native CLI, skill, and shell guard.
 
-[![version](https://img.shields.io/badge/version-0.2.4-blue)](https://github.com/shiran-yu/keyfob/releases)
+[![version](https://img.shields.io/badge/version-0.2.5-blue)](https://github.com/shiran-yu/keyfob/releases)
 [![Antigravity CLI](https://img.shields.io/badge/Antigravity_CLI-plugin-4285F4)](https://antigravity.google)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-plugin-D97757)](https://github.com/anthropics/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-plugin-111827)](https://developers.openai.com/plugins/build/plugins)
@@ -28,7 +28,7 @@ From local clone or checkout:
 agy plugin install ./plugins/keyfob
 ```
 
-Or install from marketplace/remote. The plugin registers the `usage` skill, the `PreToolUse` guard hook (`run_command`, `read_file`, `view_file`), and the `PreInvocation` secret-paste capture hook automatically.
+Or install from marketplace/remote. The plugin registers the `usage` skill, the `PreToolUse` guard hook (`run_command`, `read_file`, `view_file`, `grep_search`, `find_by_name`, `list_dir`), and the `PreInvocation` secret-paste capture hook automatically.
 
 ### Codex
 
@@ -89,8 +89,12 @@ model never needs to see it. What this covers, and what it does not, is [below](
   never becomes a message. You can open `/keyfob` yourself at any time.
 - **A guard on Claude's Bash.** Commands that would print a secret (`keyfob get`, `env`, `echo $TOKEN`,
   reading the store), carry a literal token, or need a group's secrets without `keyfob run` are refused
-  with the fix. It splits the command as a shell does, so a word inside a quoted grep pattern is not taken
+  with the fix. It looks inside loops and behind `nice`, `bash -c`, `uv run` and `ssh`. It splits the
+  command as a shell does, so a word inside a quoted grep pattern is not taken
   for `keyfob get`, `env` and the like.
+- **Stored values are taken out of Bash output.** What a command prints goes through `keyfob scrub` before
+  Claude and the transcript get it, so a script that prints its key shows `[keyfob:<name>]` instead. So does the
+  text of a file that Claude reads: a kept long output, that of a background command, or `> out.json`.
 - **Plugins say what they need.** A plugin lists its keys in a `keyfob.json`; keyfob finds it in every
   plugin enabled in your user settings, `/keyfob` shows what is missing and where to get it, and
   `keyfob check --live` asks each service a group declares a check for whether its keys still work.
@@ -110,11 +114,12 @@ model never needs to see it. What this covers, and what it does not, is [below](
   decision, so `keyfob rm` and `migrate --apply` are blocked for the agent and must be run in your terminal.
 
 Codex does not trust plugin hooks automatically. Prompt capture and the command guard start only after you
-review and trust `hooks/codex.json`; without that trust, use terminal entry and do not paste secrets into chat.
+review and trust `hooks/codex.json` in `/hooks`, and again after each keyfob update; without that trust, use
+terminal entry and do not paste secrets into chat.
 
 ## In Antigravity CLI (`agy`)
 
-- **PreToolUse guard on `run_command` and `read_file`/`view_file`.** Antigravity CLI executes shell commands via `run_command` and reads files via `read_file` (or `view_file`). Keyfob intercepts `run_command` before execution to block commands that would print secrets (`keyfob get`, `env`, `echo $TOKEN`, directly reading the store file), carry literal tokens, or execute group-protected tools without `keyfob run`, and blocks direct file reads targeting keyfob's secret store or declared `deny_paths`.
+- **PreToolUse guard on `run_command` and the file tools.** Antigravity CLI executes shell commands via `run_command` and reads files via `read_file`, `view_file`, `grep_search`, `find_by_name` and `list_dir`. Keyfob intercepts `run_command` before execution to block commands that would print secrets (`keyfob get`, `env`, `echo $TOKEN`, directly reading the store file), carry literal tokens, or execute group-protected tools without `keyfob run`, and blocks direct file reads targeting keyfob's secret store or declared `deny_paths`.
 - **PreInvocation secret-paste capture.** When a prompt contains a `keyfob: <name> <token>` line or a recognised bare token, keyfob stores it via `keyfob capture` and terminates the turn before the model is called so you can resend the prompt without the secret value.
 - **Interactive approval for deletions.** Antigravity CLI natively supports interactive permission prompts via `{"decision": "ask"}` in its PreToolUse lifecycle, so commands like `keyfob rm` or `migrate --apply` prompt you for confirmation before executing.
 - **Plugin declarations discovery.** keyfob automatically discovers `keyfob.json` files in workspace plugins (`.agents/plugins/<plugin>/` or `.agent/plugins/<plugin>/`), installed global plugins (`~/.gemini/config/plugins/<plugin>/`), and personal declarations in `~/.config/keyfob/declarations.d/`.
@@ -142,7 +147,7 @@ keyfob doctor                                   # storage in use; plaintext secr
 | `get <name>` | print a value: your terminal, your programs (the agent shell guard refuses it) |
 | `rm <name>`, `rename <old> <new>` | deletion requires the user; rename does not expose the value |
 | `migrate --keychain-prefix <old/> [--names a,b] [--apply]` | preview, then with `--apply` copy Keychain items another tool wrote as `<old/><name>`, for the declared names or `--names` |
-| `scrub` | stdin to stdout with every stored value replaced by `[keyfob:<name>]` |
+| `scrub` | stdin to stdout with every stored value, also a part of one, in base64 or hex, and as URLs, JSON and HTML write it, replaced by `[keyfob:<name>]` |
 | `capture`, `patterns`, `guard` | used by the Antigravity CLI, Claude Code and Codex plugins |
 
 **Where the values live.** The macOS Keychain, the Linux Secret Service, or, on a server or cluster with
@@ -189,11 +194,21 @@ remote server's headers are outside what keyfob can hand over.
 - It keeps tokens out of rc files, settings files and the environment of every process. With trusted local
   hooks, it intercepts a `keyfob:` line or recognised token before the model receives it. Claude rewrites the
   prompt; Antigravity CLI and Codex store the value and block/terminate that turn so the user can resend without it.
-- It does not filter what a command run under `keyfob run` prints: a script that prints its key puts it in the
-  conversation. A literal token that an agent writes into a Bash command is already in the transcript when the
+- Only what Claude Code's Bash and Read return is filtered, and the filter knows only stored values. So the guard
+  refuses every inline script (`python3 -c`, also behind `uv run` or `srun`) that names a stored or declared variable
+  and prints anything; a test `'X' in os.environ` is fine. It refuses a
+  plain `set -x` too. The filter replaces stored values of 8 characters or more, also in base64, in
+  hex and as URLs, JSON, HTML and a shell trace write them. It replaces a part of 8 characters or more too, plain,
+  in a URL, in base64 or in hex, unless it reads like words or a number (`https://`, `sk-ant-api03-`). It does not
+  know other forms, such as a value reversed, in capitals, one character per line or in a hex dump. It does not see
+  what `Monitor` or `Grep` reports, the copy of a file that `Edit` keeps in the local transcript, or the request in which Claude Code has the API count the tokens of a
+  long file before `Read` returns it. If `keyfob scrub` fails, the output goes through unchanged.
+- A literal token that an agent writes into a Bash command is already in the transcript when the
   guard refuses it; the refusal stops it from running, not from being written.
-- The guard is a seatbelt against mistakes, not a sandbox: a command written to get around it can. It fails open
-  if it cannot read its input.
+- The guard is a seatbelt against mistakes, not a sandbox: a command written to get around it can. It does not
+  look into script files, `bash <<< env`, or a wrapper with joined or rare options (`sudo -iu bob`,
+  `flock -xw 5`, `uv -q run`). It refuses `env | grep SLURM` too, also behind `ssh` or `srun`; for one harmless
+  variable use `printenv SLURM_JOB_ID`. It fails open if it cannot read its input or if the launcher cannot download keyfob.
 - Whatever runs as you can read what you can read: on a server the file store protects against other users, not
   against root; on macOS any program running as you can read keyfob's items through `/usr/bin/security` without
   a dialog, and the Keychain asks only apps that read it directly.

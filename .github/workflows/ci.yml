@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   test:
     strategy:
@@ -11,7 +13,33 @@ jobs:
         os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
       - run: cargo test --locked
       - run: sh -n plugins/keyfob/bin/keyfob
+      - run: python3 -m unittest discover -s tests
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # with the tags
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+          components: clippy
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: the launcher's binary has this src and these dependencies
+        run: |
+          v=$(sed -n 's/^VERSION=//p' plugins/keyfob/bin/keyfob)
+          # no tag yet: this commit is the release that v will be built from
+          if git rev-parse -q --verify "refs/tags/v$v" && { ! git diff --quiet "v$v" -- src || git diff "v$v" -- Cargo.lock | grep -q '^[-+]checksum'; }; then
+            echo "src or a dependency has changed since v$v: raise VERSION in the launcher and release a new binary"
+            exit 1
+          fi
+      - name: panel tests
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.356
+          claude plugin test plugins/keyfob

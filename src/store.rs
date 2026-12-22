@@ -189,7 +189,7 @@ pub struct FileStore;
 impl FileStore {
     fn load(&self) -> R<serde_json::Map<String, Value>> {
         let path = util::secrets_file();
-        if !path.exists() {
+        if !path.try_exists()? {
             return Ok(Default::default());
         }
         for (p, want) in [(util::data_dir(), 0o700), (path.clone(), 0o600)] {
@@ -200,7 +200,7 @@ impl FileStore {
                 }
             }
         }
-        Ok(util::load_json(&path).and_then(|v| v["secrets"].as_object().cloned()).unwrap_or_default())
+        Ok(util::load_own(&path)?["secrets"].as_object().cloned().unwrap_or_default())
     }
 
     fn save(&self, secrets: serde_json::Map<String, Value>) -> R<()> {
